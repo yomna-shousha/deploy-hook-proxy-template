@@ -1,6 +1,6 @@
 name = "deploy-hook-proxy"
 main = "src/index.ts"
-compatibility_date = "2024-01-01"
+compatibility_date = "2026-01-12"
 
 # The Worker will be available at: https://deploy-hook-proxy.<your-subdomain>.workers.dev
 
@@ -10,8 +10,8 @@ compatibility_date = "2024-01-01"
 
 [vars]
 # The account ID where the target Worker lives
-ACCOUNT_ID = ""
+ACCOUNT_ID = "ca913382d1ac39b396106331875a1313"
 # The script tag (Worker name) to trigger builds for
-SCRIPT_NAME = ""
+SCRIPT_NAME = "astro-app-10000000"
 # The branch to build (e.g., "main")
 BRANCH = "main"
