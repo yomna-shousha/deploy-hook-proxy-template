@@ -1,0 +1,17 @@
+name = "deploy-hook-proxy"
+main = "src/index.ts"
+compatibility_date = "2024-01-01"
+
+# The Worker will be available at: https://deploy-hook-proxy.<your-subdomain>.workers.dev
+
+# Secrets (set via `wrangler secret put`):
+# - BUILDS_API_TOKEN: Your Cloudflare API token with Workers Scripts:Edit permission
+# - WEBHOOK_SECRET: (Optional) Secret to validate incoming requests
+
+[vars]
+# The account ID where the target Worker lives
+ACCOUNT_ID = ""
+# The script tag (Worker name) to trigger builds for
+SCRIPT_NAME = ""
+# The branch to build (e.g., "main")
+BRANCH = "main"
