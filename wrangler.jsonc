@@ -1,0 +1,38 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Universal Deploy Hook Proxy
+  //
+  // ONE proxy worker handles ALL your Workers' deploy hooks.
+  // URL Pattern: POST /{worker-name}?secret=xxx&branch=main
+  //
+  // Setup:
+  // 1. Set your ACCOUNT_ID below
+  // 2. Run: wrangler secret put BUILDS_API_TOKEN
+  // 3. Run: wrangler secret put WEBHOOK_SECRET
+  // 4. Run: wrangler deploy
+  // 5. Use: POST https://deploy-hooks.<subdomain>.workers.dev/{worker-name}?secret=xxx
+
+  "name": "deploy-hooks",
+  "main": "src/index.ts",
+  "compatibility_date": "2024-12-01",
+
+  "vars": {
+    // Required: Your Cloudflare account ID
+    // Find it in the dashboard URL: dash.cloudflare.com/{account-id}/...
+    "ACCOUNT_ID": ""
+
+    // Optional: Default branch to build if not specified in request
+    // "DEFAULT_BRANCH": "main"
+  }
+
+  // Secrets (set via `wrangler secret put`):
+  //
+  // BUILDS_API_TOKEN (required):
+  //   API token with "Workers Builds:Edit" permission
+  //   Create at: dash.cloudflare.com/profile/api-tokens
+  //
+  // WEBHOOK_SECRET (required):
+  //   A random string to authenticate requests
+  //   Generate one with: openssl rand -hex 32
+  //   Include in requests as: ?secret=xxx or X-Webhook-Secret header
+}

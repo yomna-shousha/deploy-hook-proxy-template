@@ -1,35 +1,41 @@
 /**
- * Deploy Hook Proxy Worker
- * 
- * This Worker acts as a proxy between CMS webhooks (Contentful, Sanity, etc.)
- * and the Cloudflare Workers Builds API.
- * 
+ * Universal Deploy Hook Proxy Worker
+ *
+ * ONE proxy worker handles ALL your Workers' deploy hooks.
+ *
+ * URL Pattern:
+ *   POST /{worker-name}?secret=xxx              → triggers build on default branch
+ *   POST /{worker-name}?secret=xxx&branch=dev   → triggers build on "dev" branch
+ *
  * Why this exists:
- * - CMS platforms can only send POST requests to a URL (no custom auth headers)
+ * - CMS platforms (Ghost, ButterCMS, etc.) can only POST to a URL without auth headers
  * - The Builds API requires an Authorization header with an API token
- * - This Worker bridges the gap: it receives unauthenticated POSTs and calls
- *   the Builds API with the stored token
- * 
- * The Builds API flow:
- * 1. Get worker tag from script name
- * 2. Get trigger_uuid from the triggers endpoint
- * 3. POST to /builds/triggers/{trigger_uuid}/builds
- * 
- * To simplify, we cache/store the trigger_uuid as an env var after first setup.
+ * - This Worker bridges the gap: receives webhook POSTs, verifies the secret, forwards to API
+ *
+ * Security:
+ * - WEBHOOK_SECRET is REQUIRED to prevent unauthorized build triggers
+ * - Include the secret as ?secret=xxx query param or X-Webhook-Secret header
+ *
+ * Setup:
+ * 1. Deploy this worker
+ * 2. Set secrets: BUILDS_API_TOKEN and WEBHOOK_SECRET
+ * 3. Set ACCOUNT_ID in wrangler.jsonc
+ * 4. Use: https://your-proxy.workers.dev/{worker-name}?secret=your-secret
  */
 
 interface Env {
-  // Secrets (set via `wrangler secret put`)
+  // Required: API token with Workers Builds:Edit permission
   BUILDS_API_TOKEN: string;
-  WEBHOOK_SECRET?: string;
-  
-  // Environment variables (set in wrangler.toml)
+
+  // Required: Your Cloudflare account ID
   ACCOUNT_ID: string;
-  SCRIPT_NAME: string;
-  BRANCH: string;
-  
-  // The trigger UUID - set this after running the setup endpoint
-  TRIGGER_UUID?: string;
+
+  // Required: Secret to authenticate webhook requests
+  // Prevents anyone from triggering builds if they know your worker names
+  WEBHOOK_SECRET: string;
+
+  // Optional: Default branch if not specified in request
+  DEFAULT_BRANCH?: string;
 }
 
 interface APIResponse<T> {
@@ -44,268 +50,214 @@ interface Worker {
   tag: string;
 }
 
-interface Trigger {
-  trigger_uuid: string;
-  branch_includes: string[];
-  branch_excludes: string[];
-}
-
 interface Build {
   build_uuid: string;
   status: string;
 }
 
-async function apiCall<T>(url: string, token: string, options: RequestInit = {}): Promise<APIResponse<T>> {
-  const response = await fetch(url, {
-    ...options,
-    headers: {
-      'Authorization': `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      ...options.headers,
-    },
-  });
-  return response.json() as Promise<APIResponse<T>>;
-}
-
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    
-    // Setup endpoint - helps you get the trigger UUID
-    if (url.pathname === '/setup' && request.method === 'GET') {
-      return handleSetup(env);
-    }
-    
+    const path = url.pathname;
+
     // Health check
-    if (url.pathname === '/health') {
-      return new Response(JSON.stringify({ 
+    if (path === '/health' || path === '/') {
+      return jsonResponse({
         status: 'ok',
-        configured: Boolean(env.TRIGGER_UUID),
-        script: env.SCRIPT_NAME,
-        branch: env.BRANCH
-      }), {
-        headers: { 'Content-Type': 'application/json' }
+        usage: 'POST /{worker-name}?secret=xxx&branch=main',
+        example: `POST ${url.origin}/my-worker?secret=YOUR_SECRET&branch=main`,
+        docs: 'https://developers.cloudflare.com/workers/ci-cd/builds/'
       });
     }
 
-    // Only allow POST requests for triggering builds
+    // Extract worker name from path: /{worker-name}
+    const workerName = path.slice(1).split('/')[0];
+
+    if (!workerName) {
+      return errorResponse(400, 'Missing worker name in URL path', {
+        usage: 'POST /{worker-name}?branch=main',
+        example: `POST ${url.origin}/my-worker`
+      });
+    }
+
+    // Only allow POST for triggering builds
     if (request.method !== 'POST') {
-      return new Response(JSON.stringify({
-        success: false,
-        error: 'Method not allowed. Send a POST request to trigger a build.',
-        hint: 'GET /setup to find your trigger UUID, GET /health to check status'
-      }), {
-        status: 405,
-        headers: { 
-          'Content-Type': 'application/json',
-          'Allow': 'POST, GET'
-        }
+      return errorResponse(405, 'Method not allowed. Send POST to trigger a build.', {
+        usage: `POST ${url.origin}/${workerName}?secret=xxx&branch=main`
       });
     }
 
     // Validate configuration
     if (!env.BUILDS_API_TOKEN) {
-      return errorResponse(500, 'Server configuration error: missing API token. Run: wrangler secret put BUILDS_API_TOKEN');
+      return errorResponse(
+        500,
+        'Missing BUILDS_API_TOKEN. Run: wrangler secret put BUILDS_API_TOKEN'
+      );
     }
 
-    if (!env.ACCOUNT_ID || !env.SCRIPT_NAME) {
-      return errorResponse(500, 'Server configuration error: missing ACCOUNT_ID or SCRIPT_NAME in wrangler.toml');
+    if (!env.ACCOUNT_ID) {
+      return errorResponse(
+        500,
+        'Missing ACCOUNT_ID. Set "ACCOUNT_ID" in wrangler.jsonc vars'
+      );
     }
 
-    // Optional: Validate webhook secret
-    if (env.WEBHOOK_SECRET) {
-      const providedSecret = request.headers.get('X-Webhook-Secret') || 
-                             url.searchParams.get('secret');
-      
-      if (providedSecret !== env.WEBHOOK_SECRET) {
-        return errorResponse(401, 'Invalid webhook secret');
-      }
+    if (!env.WEBHOOK_SECRET) {
+      return errorResponse(
+        500,
+        'Missing WEBHOOK_SECRET. Run: wrangler secret put WEBHOOK_SECRET'
+      );
     }
 
-    // Parse request body (optional)
-    let requestBody: Record<string, unknown> = {};
-    try {
-      const text = await request.text();
-      if (text) {
-        requestBody = JSON.parse(text);
-      }
-    } catch {
-      // Body is optional
-    }
+    // Validate webhook secret (REQUIRED)
+    const providedSecret =
+      request.headers.get('X-Webhook-Secret') ||
+      url.searchParams.get('secret');
 
-    const branch = (requestBody.branch as string) || env.BRANCH || 'main';
-
-    // If we have the trigger UUID cached, use it directly
-    if (env.TRIGGER_UUID) {
-      return triggerBuild(env, env.TRIGGER_UUID, branch);
-    }
-
-    // Otherwise, we need to discover it (slower path)
-    console.log('TRIGGER_UUID not set, discovering...');
-    
-    try {
-      const triggerUuid = await discoverTriggerUuid(env, branch);
-      if (!triggerUuid) {
-        return errorResponse(404, `No trigger found for branch "${branch}". Make sure your Worker has builds configured.`);
-      }
-      
-      console.log(`Found trigger UUID: ${triggerUuid}. Add TRIGGER_UUID = "${triggerUuid}" to wrangler.toml for faster requests.`);
-      
-      return triggerBuild(env, triggerUuid, branch);
-    } catch (error) {
-      console.error('Error discovering trigger:', error);
-      return errorResponse(500, `Failed to discover trigger: ${error instanceof Error ? error.message : 'Unknown error'}`);
-    }
-  }
-};
-
-async function handleSetup(env: Env): Promise<Response> {
-  if (!env.BUILDS_API_TOKEN) {
-    return errorResponse(500, 'Missing BUILDS_API_TOKEN. Run: wrangler secret put BUILDS_API_TOKEN');
-  }
-
-  const results: Record<string, unknown> = {
-    account_id: env.ACCOUNT_ID,
-    script_name: env.SCRIPT_NAME,
-    branch: env.BRANCH,
-  };
-
-  try {
-    // Step 1: Get worker tag
-    const workersUrl = `https://api.cloudflare.com/client/v4/accounts/${env.ACCOUNT_ID}/workers/scripts`;
-    const workers = await apiCall<Worker[]>(workersUrl, env.BUILDS_API_TOKEN);
-    
-    if (!workers.success) {
-      return errorResponse(500, `Failed to list workers: ${JSON.stringify(workers.errors)}`);
-    }
-
-    const worker = workers.result.find(w => w.id === env.SCRIPT_NAME);
-    if (!worker) {
-      return errorResponse(404, `Worker "${env.SCRIPT_NAME}" not found. Available: ${workers.result.map(w => w.id).join(', ')}`);
-    }
-
-    results.worker_tag = worker.tag;
-
-    // Step 2: Get triggers
-    const triggersUrl = `https://api.cloudflare.com/client/v4/accounts/${env.ACCOUNT_ID}/builds/workers/${worker.tag}/triggers`;
-    const triggers = await apiCall<Trigger[]>(triggersUrl, env.BUILDS_API_TOKEN);
-
-    if (!triggers.success) {
-      return errorResponse(500, `Failed to list triggers: ${JSON.stringify(triggers.errors)}`);
-    }
-
-    results.triggers = triggers.result.map(t => ({
-      trigger_uuid: t.trigger_uuid,
-      branch_includes: t.branch_includes,
-      branch_excludes: t.branch_excludes,
-    }));
-
-    // Find the trigger for the configured branch
-    const matchingTrigger = triggers.result.find(t => 
-      t.branch_includes.includes(env.BRANCH) || t.branch_includes.includes('*')
-    );
-
-    if (matchingTrigger) {
-      results.recommended_trigger_uuid = matchingTrigger.trigger_uuid;
-      results.setup_instructions = `Add this to your wrangler.toml:\n\nTRIGGER_UUID = "${matchingTrigger.trigger_uuid}"`;
-    }
-
-    return new Response(JSON.stringify({
-      success: true,
-      message: 'Setup information retrieved successfully',
-      data: results
-    }, null, 2), {
-      headers: { 'Content-Type': 'application/json' }
-    });
-
-  } catch (error) {
-    return errorResponse(500, `Setup failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
-  }
-}
-
-async function discoverTriggerUuid(env: Env, branch: string): Promise<string | null> {
-  // Get worker tag
-  const workersUrl = `https://api.cloudflare.com/client/v4/accounts/${env.ACCOUNT_ID}/workers/scripts`;
-  const workers = await apiCall<Worker[]>(workersUrl, env.BUILDS_API_TOKEN);
-  
-  if (!workers.success) {
-    throw new Error(`Failed to list workers: ${JSON.stringify(workers.errors)}`);
-  }
-
-  const worker = workers.result.find(w => w.id === env.SCRIPT_NAME);
-  if (!worker) {
-    throw new Error(`Worker "${env.SCRIPT_NAME}" not found`);
-  }
-
-  // Get triggers
-  const triggersUrl = `https://api.cloudflare.com/client/v4/accounts/${env.ACCOUNT_ID}/builds/workers/${worker.tag}/triggers`;
-  const triggers = await apiCall<Trigger[]>(triggersUrl, env.BUILDS_API_TOKEN);
-
-  if (!triggers.success) {
-    throw new Error(`Failed to list triggers: ${JSON.stringify(triggers.errors)}`);
-  }
-
-  // Find matching trigger - prefer exact branch match, fall back to wildcard
-  const exactMatch = triggers.result.find(t => t.branch_includes.includes(branch));
-  if (exactMatch) return exactMatch.trigger_uuid;
-
-  const wildcardMatch = triggers.result.find(t => t.branch_includes.includes('*'));
-  if (wildcardMatch) return wildcardMatch.trigger_uuid;
-
-  return null;
-}
-
-async function triggerBuild(env: Env, triggerUuid: string, branch: string): Promise<Response> {
-  console.log(`Triggering build for ${env.SCRIPT_NAME} on branch ${branch} (trigger: ${triggerUuid})`);
-
-  const buildsUrl = `https://api.cloudflare.com/client/v4/accounts/${env.ACCOUNT_ID}/builds/triggers/${triggerUuid}/builds`;
-
-  try {
-    const response = await apiCall<Build>(buildsUrl, env.BUILDS_API_TOKEN, {
-      method: 'POST',
-      body: JSON.stringify({ branch }),
-    });
-
-    if (!response.success) {
-      console.error('Builds API error:', JSON.stringify(response));
-      return new Response(JSON.stringify({
-        success: false,
-        error: 'Failed to trigger build',
-        details: response.errors
-      }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json' }
+    if (providedSecret !== env.WEBHOOK_SECRET) {
+      return errorResponse(401, 'Unauthorized: Invalid or missing webhook secret', {
+        hint: 'Include secret as ?secret=xxx query param or X-Webhook-Secret header'
       });
     }
 
-    console.log(`Build triggered successfully: ${response.result.build_uuid}`);
+    // Get branch from query param or request body
+    let branch = url.searchParams.get('branch') || env.DEFAULT_BRANCH || 'main';
 
-    return new Response(JSON.stringify({
+    // Try to parse request body for branch override
+    try {
+      const text = await request.text();
+      if (text) {
+        const body = JSON.parse(text);
+        if (body.branch) {
+          branch = body.branch;
+        }
+      }
+    } catch {
+      // Body is optional, ignore parse errors
+    }
+
+    // Trigger the build
+    return triggerBuild(env, workerName, branch);
+  }
+};
+
+/**
+ * Trigger a build for the specified worker
+ */
+async function triggerBuild(
+  env: Env,
+  workerName: string,
+  branch: string
+): Promise<Response> {
+  console.log(`Triggering build for "${workerName}" on branch "${branch}"`);
+
+  try {
+    // Step 1: Get the worker's script tag
+    const workerTag = await getWorkerTag(env, workerName);
+    if (!workerTag) {
+      return errorResponse(404, `Worker "${workerName}" not found`, {
+        hint: 'Make sure the worker name matches exactly (case-sensitive)'
+      });
+    }
+
+    // Step 2: Call the Builds API
+    // Using the new triggerless builds endpoint: POST /builds/workers/{tag}/builds
+    const buildsUrl = `https://api.cloudflare.com/client/v4/accounts/${env.ACCOUNT_ID}/builds/workers/${workerTag}/builds`;
+
+    const response = await fetch(buildsUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.BUILDS_API_TOKEN}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ branch })
+    });
+
+    const result = (await response.json()) as APIResponse<Build>;
+
+    if (!result.success) {
+      console.error('Builds API error:', JSON.stringify(result.errors));
+      return errorResponse(response.status, 'Failed to trigger build', {
+        errors: result.errors
+      });
+    }
+
+    console.log(`Build triggered: ${result.result.build_uuid}`);
+
+    return jsonResponse({
       success: true,
       message: 'Build triggered successfully',
       build: {
-        id: response.result.build_uuid,
-        status: response.result.status,
-        branch: branch,
-        script: env.SCRIPT_NAME
+        id: result.result.build_uuid,
+        status: result.result.status,
+        worker: workerName,
+        branch: branch
       }
-    }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' }
     });
-
   } catch (error) {
-    console.error('Error calling Builds API:', error);
-    return errorResponse(500, `Failed to call Builds API: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    console.error('Error triggering build:', error);
+    return errorResponse(
+      500,
+      `Internal error: ${error instanceof Error ? error.message : 'Unknown error'}`
+    );
   }
 }
 
-function errorResponse(status: number, message: string): Response {
-  return new Response(JSON.stringify({
-    success: false,
-    error: message
-  }), {
+/**
+ * Get the script tag for a worker by name
+ * The script tag is required for the Builds API
+ */
+async function getWorkerTag(env: Env, workerName: string): Promise<string | null> {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${env.ACCOUNT_ID}/workers/scripts`;
+
+  const response = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${env.BUILDS_API_TOKEN}`,
+      'Content-Type': 'application/json'
+    }
+  });
+
+  const result = (await response.json()) as APIResponse<Worker[]>;
+
+  if (!result.success) {
+    throw new Error(`Failed to list workers: ${JSON.stringify(result.errors)}`);
+  }
+
+  const worker = result.result.find((w) => w.id === workerName);
+  return worker?.tag ?? null;
+}
+
+/**
+ * Return a JSON response
+ */
+function jsonResponse(data: Record<string, unknown>, status = 200): Response {
+  return new Response(JSON.stringify(data, null, 2), {
     status,
     headers: { 'Content-Type': 'application/json' }
   });
+}
+
+/**
+ * Return an error response
+ */
+function errorResponse(
+  status: number,
+  message: string,
+  details?: Record<string, unknown>
+): Response {
+  return new Response(
+    JSON.stringify(
+      {
+        success: false,
+        error: message,
+        ...details
+      },
+      null,
+      2
+    ),
+    {
+      status,
+      headers: { 'Content-Type': 'application/json' }
+    }
+  );
 }

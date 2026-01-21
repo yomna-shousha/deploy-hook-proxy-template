@@ -1,189 +1,295 @@
-# Deploy Hook Proxy Worker
+# Universal Deploy Hook Proxy
 
-A Cloudflare Worker that acts as a proxy between CMS webhooks and the Workers Builds API.
+**ONE proxy worker handles ALL your Workers' deploy hooks.**
 
-## Why This Exists
+Deploy once, trigger builds for any worker in your account using a simple URL pattern.
+
+## The Problem
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│  The Problem:                                                   │
-│                                                                 │
-│  CMS (Contentful, Sanity, etc.)                                │
-│       │                                                         │
-│       │  Can only send: POST https://some-url.com              │
-│       │  Cannot add: Authorization: Bearer <token>             │
-│       │                                                         │
-│  But Builds API requires the Authorization header!              │
-└─────────────────────────────────────────────────────────────────┘
-
-┌─────────────────────────────────────────────────────────────────┐
-│  The Solution:                                                  │
-│                                                                 │
-│  CMS ──POST──▶ This Worker ──POST + Auth──▶ Builds API         │
-│                (no auth)      (has token)                       │
-│                                                                 │
-│  The Worker stores the API token as a secret and adds it       │
-│  to the request when calling the Builds API.                   │
-└─────────────────────────────────────────────────────────────────┘
+CMS (Ghost, ButterCMS, etc.)
+     │
+     │  Can only send: POST https://some-url.com
+     │  Cannot add: Authorization: Bearer <token>
+     │
+But the Workers Builds API requires an Authorization header!
 ```
 
-## Setup
+## The Solution
 
-### 1. Clone/Copy this template
+```
+                    ┌─────────────────────────────┐
+                    │   Universal Proxy Worker    │
+                    │   (ONE for all workers)     │
+                    └─────────────────────────────┘
+                              │
+          ┌───────────────────┼───────────────────┐
+          │                   │                   │
+          ▼                   ▼                   ▼
+    POST /my-blog       POST /my-api       POST /docs
+    ?secret=xxx         ?secret=xxx        ?secret=xxx
+          │                   │                   │
+          ▼                   ▼                   ▼
+    Build my-blog       Build my-api       Build docs
+```
+
+**URL Pattern:** 
+```
+https://deploy-hooks.{subdomain}.workers.dev/{worker-name}?secret={your-secret}
+```
+
+## Quick Start
+
+### 1. Create the project
 
 ```bash
-cd deploy-hook-proxy-template
+npm create cloudflare@latest deploy-hooks -- --template=https://github.com/yomna-shousha/deploy-hook-proxy-template
+cd deploy-hooks
 ```
 
-### 2. Install dependencies
+### 2. Configure your account ID
+
+Edit `wrangler.jsonc`:
+
+```jsonc
+{
+  "vars": {
+    "ACCOUNT_ID": "your-account-id"  // From dashboard URL: dash.cloudflare.com/{account-id}/...
+  }
+}
+```
+
+### 3. Set secrets
 
 ```bash
-npm install
-```
-
-### 3. Configure wrangler.toml
-
-Edit `wrangler.toml` and set:
-
-```toml
-[vars]
-ACCOUNT_ID = "your-account-id"      # From dashboard URL or `wrangler whoami`
-SCRIPT_NAME = "your-worker-name"    # The Worker you want to trigger builds for
-BRANCH = "main"                     # Default branch to build
-```
-
-### 4. Create an API Token
-
-Go to https://dash.cloudflare.com/profile/api-tokens and create a token with:
-
-- **Permissions**: 
-  - Account > Workers Scripts > Edit
-  - (Add more if your build needs them)
-  
-- **Account Resources**: 
-  - Include > Your Account
-
-### 5. Set the secret
-
-```bash
+# API token with "Workers Builds:Edit" permission
+# Create at: dash.cloudflare.com/profile/api-tokens
 wrangler secret put BUILDS_API_TOKEN
-# Paste your API token when prompted
+
+# A random secret to authenticate webhook requests
+# Generate with: openssl rand -hex 32
+wrangler secret put WEBHOOK_SECRET
 ```
 
-### 6. Deploy
+### 4. Deploy
 
 ```bash
-npm run deploy
-# or
 wrangler deploy
 ```
 
-### 7. Get your webhook URL
-
-After deploying, you'll get a URL like:
-```
-https://deploy-hook-proxy.<your-subdomain>.workers.dev
-```
-
-This is the URL you paste into your CMS webhook settings!
-
-## Usage
-
-### Basic: Just trigger a build
+### 5. Use it!
 
 ```bash
-curl -X POST https://deploy-hook-proxy.<your-subdomain>.workers.dev
+# Trigger build for "my-blog" worker on main branch
+curl -X POST "https://deploy-hooks.your-subdomain.workers.dev/my-blog?secret=your-secret"
+
+# Trigger build on a different branch
+curl -X POST "https://deploy-hooks.your-subdomain.workers.dev/my-blog?secret=your-secret&branch=staging"
 ```
 
-### Override branch
+## Security
+
+**The `WEBHOOK_SECRET` is required.** Without it, anyone who knows your worker names could trigger builds.
+
+Include the secret in every request:
+- As a query parameter: `?secret=your-secret`
+- Or as a header: `X-Webhook-Secret: your-secret`
+
+### Generating a Secure Secret
 
 ```bash
-curl -X POST https://deploy-hook-proxy.<your-subdomain>.workers.dev \
-  -H "Content-Type: application/json" \
-  -d '{"branch": "develop"}'
+# Option 1: OpenSSL
+openssl rand -hex 32
+
+# Option 2: Node.js
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+
+# Option 3: Use a password manager to generate a random string
 ```
 
-### With CMS (Contentful example)
+### Rotating the Secret
 
-1. Go to Contentful > Settings > Webhooks
-2. Create a new webhook
-3. URL: `https://deploy-hook-proxy.<your-subdomain>.workers.dev`
-4. Triggers: Select "Publish" for Entry
-5. Save
-
-Now when you publish content, it triggers a build!
-
-## Optional: Webhook Secret
-
-For extra security, you can require a secret:
+If you need to rotate the secret:
 
 ```bash
 wrangler secret put WEBHOOK_SECRET
-# Enter a random string
+# Enter new secret
+
+# Then update all your CMS webhook URLs with the new secret
 ```
 
-Then include it in requests:
-```bash
-curl -X POST https://deploy-hook-proxy.<your-subdomain>.workers.dev \
-  -H "X-Webhook-Secret: your-secret"
+## CMS Integration Examples
+
+### Ghost
+
+1. Go to **Settings → Integrations → Add Custom Integration**
+2. Name it "Deploy Hook"
+3. Add Webhook:
+   - Event: **Site changed (rebuild)**
+   - Target URL: `https://deploy-hooks.your-subdomain.workers.dev/my-worker?secret=your-secret`
+
+### WordPress (with WP Webhooks plugin)
+
+1. Install [WP Webhooks](https://wordpress.org/plugins/wp-webhooks/) plugin
+2. Go to **WP Webhooks → Send Data**
+3. Add trigger for "Post published"
+4. Webhook URL: `https://deploy-hooks.your-subdomain.workers.dev/my-worker?secret=your-secret`
+
+### ButterCMS
+
+1. Go to **Settings → Webhooks**
+2. Add webhook URL: `https://deploy-hooks.your-subdomain.workers.dev/my-worker?secret=your-secret`
+
+### Contentful / Sanity / Strapi
+
+These CMS platforms support custom headers, so you can call the Builds API directly with an Authorization header. However, if you prefer using this proxy for consistency:
+
+1. Create a webhook in your CMS
+2. URL: `https://deploy-hooks.your-subdomain.workers.dev/my-worker?secret=your-secret`
+
+## API Reference
+
+### Endpoints
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/` | Health check and usage info |
+| GET | `/health` | Health check |
+| POST | `/{worker-name}` | Trigger build for worker |
+
+### Query Parameters
+
+| Parameter | Required | Description | Example |
+|-----------|----------|-------------|---------|
+| `secret` | Yes | Your webhook secret | `?secret=abc123` |
+| `branch` | No | Branch to build (default: main) | `?branch=staging` |
+
+### Request Body (optional)
+
+You can also specify the branch in the request body:
+
+```json
+{
+  "branch": "staging"
+}
 ```
 
-Or as a query parameter:
-```
-https://deploy-hook-proxy.<your-subdomain>.workers.dev?secret=your-secret
+### Responses
+
+**Success (200):**
+```json
+{
+  "success": true,
+  "message": "Build triggered successfully",
+  "build": {
+    "id": "build-uuid",
+    "status": "queued",
+    "worker": "my-worker",
+    "branch": "main"
+  }
+}
 ```
 
-## How It Compares to Pages Deploy Hooks
+**Unauthorized (401):**
+```json
+{
+  "success": false,
+  "error": "Unauthorized: Invalid or missing webhook secret",
+  "hint": "Include secret as ?secret=xxx query param or X-Webhook-Secret header"
+}
+```
 
-| Feature | Pages Deploy Hooks | This Worker |
-|---------|-------------------|-------------|
-| URL format | Secret UUID in URL | Worker URL (+ optional secret) |
-| Auth model | URL is the secret | Token stored as Worker secret |
-| Customizable | No | Yes (branch, metadata, validation) |
-| Visible in account | No | Yes (it's a Worker) |
-| Token rotation | Delete & recreate | Just update the secret |
+**Not Found (404):**
+```json
+{
+  "success": false,
+  "error": "Worker \"unknown-worker\" not found",
+  "hint": "Make sure the worker name matches exactly (case-sensitive)"
+}
+```
 
-## Architecture
+## How It Works
 
 ```
-┌──────────────┐     ┌──────────────────┐     ┌──────────────┐
-│              │     │                  │     │              │
-│  Contentful  │────▶│  This Worker     │────▶│  Builds API  │
-│  Sanity      │     │                  │     │              │
-│  Strapi      │     │  - Receives POST │     │  Triggers    │
-│  etc.        │     │  - Adds auth     │     │  build for   │
-│              │     │  - Forwards      │     │  your Worker │
-└──────────────┘     └──────────────────┘     └──────────────┘
-      │                      │                       │
-      │                      │                       │
-   No auth              Has token                 Requires
-   needed               as secret                 auth header
+┌──────────────┐     ┌──────────────────────┐     ┌──────────────┐
+│              │     │                      │     │              │
+│  Ghost       │     │   This Proxy         │     │  Builds API  │
+│  ButterCMS   │────▶│                      │────▶│              │
+│  WordPress   │     │  1. Verify secret    │     │  Triggers    │
+│  etc.        │     │  2. Add auth header  │     │  build for   │
+│              │     │  3. Forward request  │     │  your Worker │
+└──────────────┘     └──────────────────────┘     └──────────────┘
+      │                        │                        │
+   No auth                 Has token                 Requires
+   (just URL              stored as                  auth header
+   + secret)               secret
 ```
+
+## Comparison to Pages Deploy Hooks
+
+| Feature | Pages Deploy Hooks | This Proxy |
+|---------|-------------------|------------|
+| URL format | Secret UUID in URL | `/{worker-name}?secret=xxx` |
+| Auth model | URL is the secret | Explicit secret parameter |
+| Multiple sites | One hook per site | One proxy for all workers |
+| Branch selection | Fixed per hook | Dynamic via `?branch=` |
+| Customizable | No | Yes (add validation, logging, etc.) |
+| Token rotation | Delete & recreate | Update the secret |
 
 ## Troubleshooting
 
-### "Server configuration error: missing API token"
-Run `wrangler secret put BUILDS_API_TOKEN` and enter your token.
+### "Missing BUILDS_API_TOKEN"
 
-### "Server configuration error: missing account or script configuration"
-Edit `wrangler.toml` and set `ACCOUNT_ID` and `SCRIPT_NAME`.
+```bash
+wrangler secret put BUILDS_API_TOKEN
+# Paste your API token
+```
+
+### "Missing WEBHOOK_SECRET"
+
+```bash
+wrangler secret put WEBHOOK_SECRET
+# Enter a random secret string
+```
+
+### "Missing ACCOUNT_ID"
+
+Edit `wrangler.jsonc` and set your account ID in the `vars` section.
+
+### "Worker not found"
+
+- Check the worker name is spelled correctly (case-sensitive)
+- Make sure the worker exists in your account
+- Verify your API token has access to Workers Builds
 
 ### Build not triggering
-1. Check the Worker logs: `wrangler tail`
-2. Verify your API token has the right permissions
-3. Make sure the Worker/script name is correct
+
+1. Check Worker logs: `wrangler tail`
+2. Verify API token has `Workers Builds:Edit` permission
+3. Make sure the worker has builds enabled
 
 ## Local Development
 
 ```bash
+npm install
 npm run dev
-# Worker runs at http://localhost:8787
 
-# Test it:
-curl -X POST http://localhost:8787
+# Test it (will fail without secrets, but shows the flow)
+curl -X POST "http://localhost:8787/my-worker?secret=test"
 ```
 
-Note: You'll need to set secrets locally too:
+For local testing with real secrets:
+
 ```bash
-wrangler secret put BUILDS_API_TOKEN --local
+# Create .dev.vars file (gitignored)
+echo 'BUILDS_API_TOKEN=your-token' >> .dev.vars
+echo 'WEBHOOK_SECRET=your-secret' >> .dev.vars
+echo 'ACCOUNT_ID=your-account-id' >> .dev.vars
+
+npm run dev
 ```
+
+## Learn More
+
+- [Workers Builds Documentation](https://developers.cloudflare.com/workers/ci-cd/builds/)
+- [Event Subscriptions](https://developers.cloudflare.com/workers/ci-cd/builds/event-subscriptions/) - Get notified when builds complete
