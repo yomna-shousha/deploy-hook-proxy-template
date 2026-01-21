@@ -65,11 +65,19 @@ Edit `wrangler.jsonc`:
 # API token with "Workers Builds:Edit" permission
 # Create at: dash.cloudflare.com/profile/api-tokens
 wrangler secret put BUILDS_API_TOKEN
-
-# A random secret to authenticate webhook requests
-# Generate with: openssl rand -hex 32
-wrangler secret put WEBHOOK_SECRET
 ```
+
+```bash
+# Generate a random webhook secret
+openssl rand -hex 32
+# Example output: 7f3a8b2c9d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a
+
+# Save it as a secret
+wrangler secret put WEBHOOK_SECRET
+# Paste the generated secret when prompted
+```
+
+**Save this secret somewhere safe** - you'll need it for every webhook URL!
 
 ### 4. Deploy
 
@@ -77,14 +85,38 @@ wrangler secret put WEBHOOK_SECRET
 wrangler deploy
 ```
 
-### 5. Use it!
+### 5. Build your webhook URLs
+
+The URL pattern is:
+```
+https://deploy-hooks.{subdomain}.workers.dev/{worker-name}?secret={your-secret}&branch={branch}
+```
+
+| Part | Description | Example |
+|------|-------------|---------|
+| `{subdomain}` | Your workers.dev subdomain | `my-account` |
+| `{worker-name}` | The worker you want to build | `my-blog` |
+| `{your-secret}` | The WEBHOOK_SECRET you generated | `7f3a8b2c...` |
+| `{branch}` | Branch to build (optional, defaults to main) | `staging` |
+
+**Examples:**
 
 ```bash
-# Trigger build for "my-blog" worker on main branch
-curl -X POST "https://deploy-hooks.your-subdomain.workers.dev/my-blog?secret=your-secret"
+# Build "my-blog" on main branch
+https://deploy-hooks.my-account.workers.dev/my-blog?secret=7f3a8b2c9d4e5f6a
 
-# Trigger build on a different branch
-curl -X POST "https://deploy-hooks.your-subdomain.workers.dev/my-blog?secret=your-secret&branch=staging"
+# Build "my-blog" on staging branch
+https://deploy-hooks.my-account.workers.dev/my-blog?secret=7f3a8b2c9d4e5f6a&branch=staging
+
+# Build "my-api" on develop branch  
+https://deploy-hooks.my-account.workers.dev/my-api?secret=7f3a8b2c9d4e5f6a&branch=develop
+```
+
+### 6. Test it!
+
+```bash
+# Test with curl
+curl -X POST "https://deploy-hooks.your-subdomain.workers.dev/my-blog?secret=your-secret"
 ```
 
 ## Security
